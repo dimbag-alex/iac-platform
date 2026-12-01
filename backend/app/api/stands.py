@@ -6,16 +6,27 @@
 или как уже разобранный JSON-объект той же структуры.
 Применённые спецификации версионируются в БД: поддерживаются реестр стендов,
 история версий, откат на предыдущую версию и проверка соответствия (drift).
+
+Подсистема оркестрации (ТЗ 4.2.3) на каждое применение генерирует
+Terraform-конфигурацию и Ansible-плейбук и сохраняет их в версионированном
+хранилище артефактов (ТЗ 4.3.1). Применение выполняет terraform CLI, если
+он установлен на сервере (IAC_ENGINE=auto/terraform), иначе — нативный
+драйвер API подсистемы интеграции; выбранный исполнитель фиксируется в
+ответе и в журнале аудита.
 """
-from fastapi import APIRouter, Body, Depends, HTTPException
+from typing import Optional
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import ValidationError
 from sqlalchemy.orm import Session as DbSession
 
+from ..config import settings
 from ..db import repository
 from ..db.models import User
+from ..orchestration import ArtifactStore, detect_tools, render_all, terraform_apply
 from ..schemas import StandSpec, load_stand_spec
 from ..zvirt import ZvirtError, ZvirtService
-from .deps import get_db, raise_http, require_role, require_service
+from .deps import get_artifact_store, get_db, raise_http, require_role, require_service
 
 router = APIRouter(tags=["stands"])
 
@@ -68,28 +79,79 @@ def preview_stand(
 @router.post("/stands/apply")
 def apply_stand(
     payload: dict = Body(...),
+    engine: Optional[str] = Query(None, description="auto | terraform | native"),
     service: ZvirtService = Depends(require_service),
+    store: ArtifactStore = Depends(get_artifact_store),
     db: DbSession = Depends(get_db),
     user: User = Depends(require_role("operator")),
 ) -> dict:
     """!
     @brief Идемпотентное развёртывание стенда по спецификации.
 
-    Применённая спецификация сохраняется в БД как новая версия
-    (версионирование конфигураций, ТЗ 4.2.3).
+    Спецификация сохраняется в БД как новая версия (ТЗ 4.2.3), из неё
+    генерируются Terraform/Ansible-артефакты (хранилище версий, ТЗ 4.3.1).
+    Исполнитель: terraform CLI (если доступен и выбран) или нативный
+    драйвер API гипервизора.
     """
     spec = _parse_spec(payload)
-    try:
-        report = service.apply_stand(spec)
-    except ZvirtError as exc:
-        repository.record_audit(db, user.username, "stand.apply",
-                                object_ref=spec.stand, result="error", detail=str(exc))
-        raise_http(exc)
     version = repository.save_stand_version(
         db, spec.stand, _spec_source(payload), user.username)
+    workdir = store.save(spec.stand, version, render_all(spec))
+    chosen = (engine or settings.orchestration.engine or "auto").lower()
+    if chosen not in ("auto", "terraform", "native"):
+        raise HTTPException(status_code=422, detail=f"Неизвестный исполнитель: {chosen}")
+    if chosen in ("auto", "terraform") and detect_tools().terraform_available:
+        report = _apply_via_terraform(spec, service, workdir)
+        if report is None and chosen == "terraform":
+            raise HTTPException(status_code=502, detail="terraform apply завершился ошибкой")
+    else:
+        report = None
+    if report is None:
+        try:
+            report = service.apply_stand(spec)
+            report["engine"] = "native-api"
+        except ZvirtError as exc:
+            repository.record_audit(db, user.username, "stand.apply",
+                                    object_ref=spec.stand, result="error", detail=str(exc))
+            raise_http(exc)
     repository.record_audit(db, user.username, "stand.apply", object_ref=spec.stand,
-                            detail=f"version={version} created={report['created']}")
+                            detail=f"version={version} engine={report.get('engine')} "
+                                   f"created={report.get('created')}")
     return {**report, "version": version}
+
+
+def _apply_via_terraform(spec: StandSpec, service: ZvirtService, workdir) -> Optional[dict]:
+    """!
+    @brief Применение спецификации terraform CLI поверх сгенерированных файлов.
+    @return Отчёт применения или None при ошибке (вызывающий решает, как fallback).
+    """
+    try:
+        env = _tf_env(spec, service)
+    except ZvirtError:
+        return None
+    try:
+        result = terraform_apply(workdir, env)
+    except (FileNotFoundError, Exception):
+        return None
+    if not result.ok:
+        return None
+    return {"stand": spec.stand, "engine": "terraform",
+            "created": [vm.name for vm in spec.resolved_vms()],
+            "existing": [], "failed": {}, "log": result.log[-4000:]}
+
+
+def _tf_env(spec: StandSpec, service: ZvirtService) -> dict:
+    """! Переменные TF_VAR_* для terraform: подключение и идентификаторы объектов."""
+    env = {
+        "TF_VAR_ovirt_url": f"{settings.zvirt.url}/ovirt-engine/api",
+        "TF_VAR_ovirt_username": settings.zvirt.username,
+        "TF_VAR_ovirt_password": settings.zvirt.password,
+        "TF_VAR_ovirt_cluster_name": service.cluster_id(spec.cluster),
+        "TF_VAR_ovirt_vnic_profile": service.vnic_profile_id(spec.network),
+    }
+    for vm in spec.resolved_vms():
+        env[f"TF_VAR_ovirt_template_{vm.name.replace('-', '_')}"] = service.template_id(vm.template)
+    return env
 
 
 @router.post("/stands/destroy")
@@ -126,13 +188,22 @@ def _spec_source(payload: dict) -> str:
 @router.get("/stands")
 def list_stands(
     db: DbSession = Depends(get_db),
-    _: User = Depends(require_role("viewer")),
+    user: User = Depends(require_role("viewer")),
 ) -> list:
-    """! Реестр известных платформе стендов (последние версии спецификаций)."""
+    """!
+    @brief Реестр известных платформе стендов (последние версии спецификаций).
+
+    Ролевая модель: администратор видит все стенды, остальные роли —
+    только созданные ими (пользователь работает со своими стендами
+    через платформу, без доступа к гипервизору).
+    """
+    rows = repository.list_stands(db)
+    if user.role != "admin":
+        rows = [r for r in rows if r.applied_by == user.username]
     return [
         {"stand": row.stand, "version": row.version, "applied_by": row.applied_by,
          "created_at": row.created_at.isoformat() if row.created_at else None}
-        for row in repository.list_stands(db)
+        for row in rows
     ]
 
 
@@ -226,3 +297,39 @@ def stand_drift(
         "unexpected": sorted(actual - expected),
         "in_sync": expected == actual,
     }
+
+
+# ---------- Артефакты оркестрации (Terraform/Ansible, ТЗ 4.2.3, 4.3.1) ----------
+
+@router.get("/stands/{stand}/versions/{version}/artifacts")
+def list_artifacts(
+    stand: str,
+    version: int,
+    store: ArtifactStore = Depends(get_artifact_store),
+    db: DbSession = Depends(get_db),
+    _: User = Depends(require_role("viewer")),
+) -> dict:
+    """! Список сгенерированных IaC-артефактов версии стенда."""
+    if repository.get_stand_version(db, stand, version) is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Версия v{version} стенда '{stand}' не найдена")
+    return {"stand": stand, "version": version, "files": store.list_files(stand, version)}
+
+
+@router.get("/stands/{stand}/versions/{version}/artifacts/{name}")
+def get_artifact(
+    stand: str,
+    version: int,
+    name: str,
+    store: ArtifactStore = Depends(get_artifact_store),
+    db: DbSession = Depends(get_db),
+    _: User = Depends(require_role("viewer")),
+) -> dict:
+    """! Содержимое артефакта оркестрации (main.tf, playbook.yml, ...)."""
+    if repository.get_stand_version(db, stand, version) is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Версия v{version} стенда '{stand}' не найдена")
+    content = store.read(stand, version, name)
+    if content is None:
+        raise HTTPException(status_code=404, detail=f"Артефакт '{name}' не найден")
+    return {"stand": stand, "version": version, "name": name, "content": content}

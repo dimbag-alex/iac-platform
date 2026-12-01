@@ -154,6 +154,11 @@
     </section>
     <div class="toolbar">
       <button class="btn" onclick="standAction('preview')">Предпросмотр</button>
+      <select id="stand-engine" title="Исполнитель IaC" style="background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px">
+        <option value="auto">исполнитель: auto</option>
+        <option value="terraform">исполнитель: terraform</option>
+        <option value="native">исполнитель: native API</option>
+      </select>
       <button class="btn primary" onclick="standAction('apply')">Применить (apply)</button>
       <button class="btn danger" onclick="if(confirm('Удалить все ВМ стенда?')) standAction('destroy')">Удалить стенд (destroy)</button>
       <span class="spacer"></span>
@@ -222,6 +227,25 @@
       <button class="btn" onclick="closeCreateVm()">Отмена</button>
       <button class="btn primary" id="vm-create-btn" onclick="createVm()">Создать</button>
     </div>
+  </div>
+</div>
+
+<!-- ====================== МОДАЛКА: СВОДКА ПО ВМ ====================== -->
+<div class="modal-bg" id="vm-info-modal">
+  <div class="modal" style="width:560px">
+    <h2>Виртуальная машина</h2>
+    <div id="vm-info-body"></div>
+    <div class="actions"><button class="btn" onclick="closeVmInfo()">Закрыть</button></div>
+  </div>
+</div>
+
+<!-- ====================== МОДАЛКА: АРТЕФАКТЫ IaC ====================== -->
+<div class="modal-bg" id="artifacts-modal">
+  <div class="modal" style="width:720px">
+    <h2 id="artifacts-title">Артефакты оркестрации</h2>
+    <div class="toolbar" id="artifacts-files"></div>
+    <pre class="out" id="artifacts-content" style="max-height:60vh">выберите файл</pre>
+    <div class="actions"><button class="btn" onclick="closeArtifacts()">Закрыть</button></div>
   </div>
 </div>
 
@@ -419,13 +443,13 @@ async function loadVms() {
     const vms = await req("/api/v1/vms");
     if (!vms.length) { wrap.innerHTML = `<div class="card muted">Виртуальных машин нет. Создайте первую — кнопка справа вверху.</div>`; return; }
     wrap.innerHTML = `<table><thead><tr>
-      <th>Имя</th><th>Статус</th><th>Память</th><th>vCPU</th><th>Описание</th><th style="width:230px">Действия</th>
+      <th>Имя</th><th>Статус</th><th>IP-адреса</th><th>Память</th><th>vCPU</th><th style="width:340px">Действия</th>
       </tr></thead><tbody>${vms.map(vm => `<tr>
         <td><b>${esc(vm.name)}</b><br><span class="muted" style="font-size:11px">${esc(vm.id)}</span></td>
         <td>${badge(vm.status)}</td>
+        <td>${(vm.ips || []).length ? vm.ips.map(ip => `<code>${esc(ip)}</code>`).join("<br>") : '<span class="muted">—</span>'}</td>
         <td>${vm.memory_mib} MiB</td>
         <td>${vm.vcpu}</td>
-        <td class="muted">${esc(vm.description || "")}</td>
         <td>${vmButtons(vm)}</td>
       </tr>`).join("")}</tbody></table>`;
     clearTimeout(vmsTimer);
@@ -440,8 +464,66 @@ function vmButtons(vm) {
   if (st === "up") out += act("shutdown", "Выключение") + act("stop", "Стоп", "danger");
   if (st === "suspended") out += act("start", "▶ Продолжить", "primary");
   if (TRANSIENT.has(st)) out += `<span class="spin"></span> `;
+  if (st === "up") out += `<button class="btn sm" onclick="vmConsole('${id}','${esc(vm.name)}')">🖥 Консоль</button> `;
+  out += `<button class="btn sm" onclick="vmDetails('${id}')">Подробнее</button> `;
   out += `<button class="btn sm danger" onclick="vmDelete('${id}','${esc(vm.name)}')">Удалить</button>`;
   return out;
+}
+
+// Детальная карточка ВМ: ресурсы, гостевая ОС, сеть (гостевой агент), консоль.
+async function vmDetails(id) {
+  const modal = document.getElementById("vm-info-modal");
+  const body = document.getElementById("vm-info-body");
+  modal.classList.add("open");
+  body.innerHTML = `<span class="spin"></span> <span class="muted">загрузка…</span>`;
+  try {
+    const vm = await req(`/api/v1/vms/${id}`);
+    const nics = (vm.nics || []).map(n =>
+      `<tr><td>${esc(n.name)}</td><td><code>${esc(n.mac)}</code></td>
+       <td>${n.ips.length ? n.ips.map(ip => `<code>${esc(ip)}</code>`).join(", ") : '<span class="muted">нет данных</span>'}</td></tr>`
+    ).join("");
+    const disp = vm.display || {};
+    body.innerHTML = `
+      <div class="form-row"><label>Статус</label><div>${badge(vm.status)}</div></div>
+      <div class="form-cols">
+        <div class="form-row"><label>Память</label><div>${vm.memory_mib} MiB</div></div>
+        <div class="form-row"><label>vCPU</label><div>${vm.vcpu}</div></div>
+        <div class="form-row"><label>Шаблон</label><div>${esc(vm.template || "")}</div></div>
+      </div>
+      <div class="form-row"><label>Описание</label><div>${esc(vm.description || "—")}</div></div>
+      <div class="form-row"><label>FQDN (гостевой агент)</label><div>${esc(vm.fqdn || "—")}</div></div>
+      <div class="form-row"><label>Гостевая ОС</label><div>${esc((vm.guest_os && vm.guest_os.distribution) || "—")}
+        <span class="muted">${esc((vm.guest_os && vm.guest_os.kernel) || "")} ${esc((vm.guest_os && vm.guest_os.architecture) || "")}</span></div></div>
+      <div class="form-row"><label>Сетевые интерфейсы</label>
+        ${nics ? `<table><thead><tr><th>vNIC</th><th>MAC</th><th>IPv4</th></tr></thead><tbody>${nics}</tbody></table>`
+               : '<div class="muted">данные появятся при запущенной ВМ с гостевым агентом</div>'}</div>
+      <div class="form-row"><label>Графическая консоль</label>
+        <div>${disp.address ? `${esc((disp.type || "").toUpperCase())} · ${esc(disp.address)}${disp.secure_port ? ":" + disp.secure_port : ""}` : '<span class="muted">доступна при запущенной ВМ</span>'}</div></div>
+      <div class="form-row"><label>Создана</label><div class="muted">${fmtTime(vm.creation_time) || "—"}</div></div>`;
+  } catch (e) { body.innerHTML = `<div class="muted">${esc(e.message)}</div>`; }
+}
+function closeVmInfo() { document.getElementById("vm-info-modal").classList.remove("open"); }
+
+// Консоль ВМ: скачивание .vv-файла (одноразовый билет, открывается remote-viewer).
+async function vmConsole(id, name) {
+  try {
+    const r = await fetch(`${API}/api/v1/vms/${id}/console`, {
+      headers: authToken ? { Authorization: "Bearer " + authToken } : {},
+    });
+    if (!r.ok) {
+      let msg = "HTTP " + r.status;
+      try { msg += ": " + ((await r.json()).detail || ""); } catch (e) {}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `${name}.vv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+    const expiry = r.headers.get("X-Console-Expiry") || "120";
+    toast(`${name}: файл консоли загружен, билет действует ${expiry} с — откройте его в remote-viewer`);
+  } catch (e) { toast(e.message, "err"); }
 }
 async function vmAction(id, action, name) {
   try {
@@ -516,20 +598,48 @@ async function standAction(action) {
   const busy = document.getElementById("stand-busy");
   const out = document.getElementById("stand-result");
   busy.innerHTML = `<span class="spin"></span> выполняется ${action}…`;
+  const engine = document.getElementById("stand-engine").value;
+  const suffix = action === "apply" ? `?engine=${engine}` : "";
   try {
-    const res = await req(`/api/v1/stands/${action}`, {
+    const res = await req(`/api/v1/stands/${action}${suffix}`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ yaml: document.getElementById("stand-yaml").value }),
     });
     out.textContent = JSON.stringify(res, null, 2);
     if (action === "apply") loadStandRegistry();
     const failed = res.failed && Object.keys(res.failed).length;
-    toast(failed ? `${action}: есть ошибки (${failed})` : `${action}: выполнено`, failed ? "err" : "ok");
+    const via = res.engine ? ` через ${res.engine}` : "";
+    toast(failed ? `${action}: есть ошибки (${failed})` : `${action}: выполнено${via}`, failed ? "err" : "ok");
   } catch (e) {
     out.textContent = e.message;
     toast(e.message, "err");
   } finally { busy.innerHTML = ""; }
 }
+
+// Артефакты оркестрации версии стенда (main.tf, playbook.yml, ...).
+async function standArtifacts(stand, version) {
+  const modal = document.getElementById("artifacts-modal");
+  document.getElementById("artifacts-title").textContent = `Артефакты IaC: ${stand} · v${version}`;
+  document.getElementById("artifacts-files").innerHTML = `<span class="spin"></span>`;
+  document.getElementById("artifacts-content").textContent = "выберите файл";
+  modal.classList.add("open");
+  try {
+    const res = await req(`/api/v1/stands/${encodeURIComponent(stand)}/versions/${version}/artifacts`);
+    document.getElementById("artifacts-files").innerHTML = res.files.map(f =>
+      `<button class="btn sm" onclick="standArtifactFile('${esc(stand)}', ${version}, '${esc(f)}')">${esc(f)}</button>`
+    ).join("") || '<span class="muted">файлов нет</span>';
+  } catch (e) {
+    document.getElementById("artifacts-files").innerHTML = "";
+    document.getElementById("artifacts-content").textContent = e.message;
+  }
+}
+async function standArtifactFile(stand, version, name) {
+  try {
+    const res = await req(`/api/v1/stands/${encodeURIComponent(stand)}/versions/${version}/artifacts/${encodeURIComponent(name)}`);
+    document.getElementById("artifacts-content").textContent = res.content;
+  } catch (e) { document.getElementById("artifacts-content").textContent = e.message; }
+}
+function closeArtifacts() { document.getElementById("artifacts-modal").classList.remove("open"); }
 
 // ---------- каталог ----------
 async function loadCatalog() {
@@ -619,6 +729,7 @@ async function loadStandRegistry() {
     box.innerHTML = stands.map(s => `<div class="iso">
       <span><b>${esc(s.stand)}</b> · версия ${s.version} · ${esc(s.applied_by)}</span>
       <span>
+        <button class="btn sm" onclick="standArtifacts('${esc(s.stand)}', ${s.version})">Артефакты IaC</button>
         <button class="btn sm" onclick="standDrift('${esc(s.stand)}')">drift</button>
         <button class="btn sm danger" onclick="standRollback('${esc(s.stand)}')">Откат</button>
       </span></div>`).join("") || `<div class="muted">применённых стендов нет</div>`;

@@ -1,16 +1,16 @@
 {
   "navigation_timing_ms": {
     "dns": 0,
-    "tcp": 0,
-    "ttfb": 1,
+    "tcp": 1,
+    "ttfb": 0,
     "download": 1,
-    "dom_ready": 7,
-    "full_load": 10
+    "dom_ready": 5,
+    "full_load": 8
   },
   "cdp": {
-    "JSHeapUsedSize_bytes": 2811084,
+    "JSHeapUsedSize_bytes": 2825396,
     "Documents": 3,
-    "Nodes": 705,
+    "Nodes": 774,
     "LayoutCount": 0
   }
 }

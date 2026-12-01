@@ -140,3 +140,22 @@ def require_service() -> ZvirtService:
 def raise_http(error: ZvirtError) -> None:
     """! Преобразует ошибку интеграции в HTTPException с подходящим статусом."""
     raise HTTPException(status_code=http_status_for(error), detail=error_detail(error))
+
+
+# ------------------------------------------------------------------
+# Подсистема оркестрации IaC
+# ------------------------------------------------------------------
+
+@lru_cache(maxsize=1)
+def _artifact_store_cache():
+    """! Синглтон хранилища сгенерированных артефактов (ТЗ 4.3.1)."""
+    from pathlib import Path
+
+    from ..orchestration import ArtifactStore
+
+    return ArtifactStore(Path(settings.orchestration.artifacts_dir))
+
+
+def get_artifact_store():
+    """! Хранилище артефактов оркестрации (для DI в эндпоинтах)."""
+    return _artifact_store_cache()

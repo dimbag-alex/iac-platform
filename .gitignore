@@ -12,3 +12,4 @@ latex/
 rtf/
 iac.db
 *.db-journal
+data/

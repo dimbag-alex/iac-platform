@@ -33,10 +33,12 @@
 
 | Метод | Путь | Роль | Описание |
 |---|---|---|---|
-| GET | `/stands` | viewer | Реестр стендов (последние версии спецификаций) |
+| GET | `/stands` | viewer | Реестр стендов (последние версии; не-admin — только свои) |
 | GET | `/stands/{stand}/versions` | viewer | История версий спецификации |
 | POST | `/stands/{stand}/rollback` | operator | Откат на предыдущую версию (линейная история) |
 | GET | `/stands/{stand}/drift` | viewer | Расхождение спецификации и гипервизора |
+| GET | `/stands/{stand}/versions/{v}/artifacts` | viewer | Список сгенерированных IaC-артефактов версии |
+| GET | `/stands/{stand}/versions/{v}/artifacts/{name}` | viewer | Содержимое артефакта (`main.tf`, `playbook.yml`, `inventory.ovirt.yml`) |
 
 ## Инвентарь и мониторинг (`/api/v1/inventory`)
 
@@ -55,9 +57,10 @@
 
 | Метод | Путь | Описание |
 |---|---|---|
-| GET | `/vms?search=` | Список ВМ (id, имя, статус, память, vCPU) |
+| GET | `/vms?search=` | Список ВМ (id, имя, статус, память, vCPU, IP для запущенных) |
 | POST | `/vms` | Создать ВМ (201). Тело: `VmCreateRequest` — см. ниже |
-| GET | `/vms/{id}` | Детали ВМ |
+| GET | `/vms/{id}` | Детали ВМ: ресурсы, FQDN, гостевая ОС, vNIC + IP (гостевой агент), параметры консоли |
+| GET | `/vms/{id}/console` | Файл консоли `.vv` (одноразовый билет, virt-viewer/remote-viewer) |
 | POST | `/vms/{id}/actions/{action}` | Действие: `start` `stop` `shutdown` `reboot` `suspend` `reset` |
 | DELETE | `/vms/{id}` | Удалить ВМ (с повторами при заблокированных дисках) |
 
@@ -85,8 +88,16 @@
 | Метод | Путь | Описание |
 |---|---|---|
 | POST | `/stands/preview` | План без изменений (create/skip + текущие статусы) |
-| POST | `/stands/apply` | Идемпотентное развёртывание: `created`/`existing`/`failed` |
+| POST | `/stands/apply?engine=auto` | Идемпотентное развёртывание: `created`/`existing`/`failed` + `engine` (terraform или native-api) |
 | POST | `/stands/destroy` | Остановка (shutdown → stop) и удаление ВМ: `deleted`/`missing`/`failed` |
+
+При каждом apply спецификация версионируется в БД, а из неё генерируются
+артефакты оркестрации (ТЗ 4.2.3, 4.3.1): `main.tf` (провайдер oVirt),
+`playbook.yml` и `inventory.ovirt.yml` в хранилище `data/iac/<стенд>/v<N>/`.
+Исполнитель выбирается параметром `engine` или переменной `IAC_ENGINE`:
+`auto` (terraform CLI, если установлен, иначе нативный драйвер API),
+`terraform` (только terraform; ошибка 502 при сбое), `native` (только API).
+Выбранный исполнитель фиксируется в журнале аудита.
 
 Схема спецификации (см. `examples/stand.yaml`): `stand`, `cluster`,
 `storage_domain`, `network`, `defaults {memory_mib, vcpu, disk_gib}`,

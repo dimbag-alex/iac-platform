@@ -63,6 +63,44 @@ def get_vm(vm_id: str, service: ZvirtService = Depends(require_service),
         raise_http(exc)
 
 
+@router.get("/vms/{vm_id}/console")
+def vm_console(
+    vm_id: str,
+    service: ZvirtService = Depends(require_service),
+    db: DbSession = Depends(get_db),
+    user: User = Depends(require_role("viewer")),
+):
+    """!
+    @brief Файл подключения к графической консоли ВМ (.vv, virt-viewer).
+
+    Платформа запрашивает одноразовый билет у гипервизора и отдаёт
+    готовый файл: пользователь получает консоль своего стенда, не имея
+    учётной записи zVirt (ТЗ 4.3.4 — VNC/SPICE; доступ фиксируется в аудите).
+    """
+    from fastapi.responses import Response
+
+    from ..zvirt import mappers as _mappers
+
+    try:
+        console = service.create_console_ticket(vm_id)
+    except ZvirtError as exc:
+        repository.record_audit(db, user.username, "vm.console",
+                                object_ref=vm_id, result="error", detail=str(exc))
+        raise_http(exc)
+    repository.record_audit(db, user.username, "vm.console",
+                            object_ref=console["vm_name"], detail=console["type"])
+    body = _mappers.render_vv_file(console)
+    return Response(
+        content=body,
+        media_type="application/x-virt-viewer",
+        headers={
+            "Content-Disposition": f'attachment; filename="{console["vm_name"]}.vv"',
+            "X-Console-Type": console["type"],
+            "X-Console-Expiry": str(console["expiry_seconds"]),
+        },
+    )
+
+
 @router.post("/vms/{vm_id}/actions/{action}")
 def vm_action(
     vm_id: str,

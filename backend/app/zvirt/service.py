@@ -117,14 +117,86 @@ class ZvirtService:
     # ------------------------------------------------------------------
 
     def list_vms(self, search: Optional[str] = None) -> List[Dict[str, Any]]:
-        """! Список ВМ, опционально с критериями поиска zVirt."""
+        """!
+        @brief Список ВМ, опционально с критериями поиска zVirt.
+
+        Для запущенных ВМ дополнительно подтягиваются IP-адреса
+        (гостевой агент, reporteddevices): по одному подзапросу на ВМ.
+        """
         params = {"search": search} if search else None
         payload = self._client.get("/vms", params=params)
-        return [mappers.vm_summary(vm) for vm in mappers.unwrap_collection(payload, "vms")]
+        result = []
+        for raw in mappers.unwrap_collection(payload, "vms"):
+            summary = mappers.vm_summary(raw)
+            if summary.get("status") == "up":
+                summary["ips"] = self._vm_ips(str(summary["id"]))
+            else:
+                summary["ips"] = []
+            result.append(summary)
+        return result
 
     def get_vm(self, vm_id: str) -> Dict[str, Any]:
-        """! Детальная информация о ВМ по идентификатору."""
-        return mappers.vm_detail(self._client.get(f"/vms/{vm_id}"))
+        """!
+        @brief Детальная информация о ВМ: ресурсы, ОС, IP-адреса, консоль.
+
+        IP-адреса и сведения о гостевой ОС доступны только при запущенной
+        ВМ с активным гостевым агентом zVirt.
+        """
+        raw = self._client.get(f"/vms/{vm_id}")
+        detail = mappers.vm_detail(raw)
+        if detail.get("status") == "up":
+            detail["nics"] = self._vm_nics_with_ips(vm_id)
+            detail["ips"] = sorted({ip for nic in detail["nics"] for ip in nic["ips"]})
+        return detail
+
+    def _vm_nics_with_ips(self, vm_id: str) -> List[Dict[str, Any]]:
+        """! vNIC ВМ с IP-адресами из reporteddevices (гостевой агент)."""
+        payload = self._client.get(f"/vms/{vm_id}/nics")
+        nics = []
+        for raw in mappers.unwrap_collection(payload, "nics"):
+            nic = mappers.nic_summary(raw)
+            try:
+                devices = self._client.get(f"/vms/{vm_id}/nics/{nic['id']}/reporteddevices")
+                for dev in mappers.unwrap_collection(devices, "reporteddevices"):
+                    nic["ips"].extend(mappers.ip_addresses(dev))
+            except ZvirtError:
+                pass  # reporteddevices недоступны без гостевого агента
+            nic["ips"] = sorted(set(nic["ips"]))
+            nics.append(nic)
+        return nics
+
+    def _vm_ips(self, vm_id: str) -> List[str]:
+        """! Плоский список IPv4-адресов ВМ (пустой без гостевого агента)."""
+        return sorted({ip for nic in self._vm_nics_with_ips(vm_id) for ip in nic["ips"]})
+
+    def create_console_ticket(self, vm_id: str, expiry_seconds: int = 120) -> Dict[str, Any]:
+        """!
+        @brief Одноразовый билет графической консоли ВМ (VNC/SPICE, ТЗ 4.3.4).
+
+        Платформа запрашивает билет у гипервизора и отдаёт пользователю
+        готовый файл подключения (.vv, virt-viewer): пользователь получает
+        доступ к консоли, не имея учётной записи zVirt (отрыв от гипервизора).
+        @return Параметры консоли: type, address, port, secure_port, ticket.
+        """
+        raw = self._client.get(f"/vms/{vm_id}")
+        detail = mappers.vm_detail(raw)
+        display = detail["display"]
+        if not display.get("address") or not (display.get("port") or display.get("secure_port")):
+            raise ZvirtNotFoundError(
+                f"графическая консоль ВМ {vm_id} (ВМ должна быть запущена)")
+        response = self._client.post(
+            f"/vms/{vm_id}/ticket", body={"expired": False, "async": False})
+        ticket = response.get("ticket") or {}
+        return {
+            "vm_id": vm_id,
+            "vm_name": detail.get("name") or vm_id,
+            "type": display.get("type") or "vnc",
+            "address": display["address"],
+            "port": display.get("port"),
+            "secure_port": display.get("secure_port"),
+            "ticket": str(ticket.get("value") or ""),
+            "expiry_seconds": mappers.to_int(ticket.get("expiry"), expiry_seconds),
+        }
 
     def find_vm_by_name(self, name: str) -> Optional[Dict[str, Any]]:
         """! Идемпотентность IaC: поиск ВМ по точному имени."""
@@ -466,6 +538,26 @@ class ZvirtService:
         if not vm_id:
             raise ZvirtNotFoundError("ВМ создана, но ответ не содержит id")
         return str(vm_id)
+
+    def cluster_id(self, name: str) -> str:
+        """! Идентификатор кластера по имени (для TF_VAR_*) или ошибка."""
+        payload = self._client.get("/clusters", params={"search": f"name={name}"})
+        for raw in mappers.unwrap_collection(payload, "clusters"):
+            if raw.get("name") == name:
+                return str(raw["id"])
+        raise ZvirtNotFoundError(f"кластер '{name}'")
+
+    def template_id(self, name: str) -> str:
+        """! Идентификатор шаблона по имени (для TF_VAR_*) или ошибка."""
+        payload = self._client.get("/templates", params={"search": f"name={name}"})
+        for raw in mappers.unwrap_collection(payload, "templates"):
+            if raw.get("name") == name:
+                return str(raw["id"])
+        raise ZvirtNotFoundError(f"шаблон '{name}'")
+
+    def vnic_profile_id(self, network_name: str) -> str:
+        """! Идентификатор vNIC-профиля логической сети по имени сети."""
+        return self._vnic_profile_id(network_name)
 
     def _vnic_profile_id(self, network_name: str) -> str:
         """! Идентификатор vNIC-профиля логической сети (нужен для создания vNIC)."""

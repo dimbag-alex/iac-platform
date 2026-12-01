@@ -94,6 +94,14 @@ class AuthSettings:
 
 
 @dataclass(frozen=True)
+class OrchestrationSettings:
+    """! Параметры подсистемы оркестрации IaC (ТЗ 4.2.3)."""
+
+    artifacts_dir: str
+    engine: str  # auto | terraform | native
+
+
+@dataclass(frozen=True)
 class Settings:
     """! Настройки приложения, собранные из переменных окружения."""
 
@@ -103,6 +111,7 @@ class Settings:
     zvirt: ZvirtSettings
     db: DbSettings
     auth: AuthSettings
+    orchestration: OrchestrationSettings
 
 
 def load_settings(env: Dict[str, str] = None) -> Settings:
@@ -121,7 +130,7 @@ def load_settings(env: Dict[str, str] = None) -> Settings:
     )
     return Settings(
         app_name="IaC Platform",
-        version="0.4.0",
+        version="0.5.0",
         debug=_env_bool(source, "IAC_DEBUG", False),
         zvirt=zvirt,
         db=DbSettings(
@@ -131,6 +140,10 @@ def load_settings(env: Dict[str, str] = None) -> Settings:
             session_ttl_hours=_env_float(source, "IAC_SESSION_TTL_HOURS", 12.0),
             lockout_threshold=int(_env_float(source, "IAC_LOCKOUT_THRESHOLD", 5)),
             admin_password=get("IAC_ADMIN_PASSWORD") or "admin",
+        ),
+        orchestration=OrchestrationSettings(
+            artifacts_dir=get("IAC_ARTIFACTS_DIR") or "data/iac",
+            engine=(get("IAC_ENGINE") or "auto").strip().lower(),
         ),
     )
 
