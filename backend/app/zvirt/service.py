@@ -184,8 +184,7 @@ class ZvirtService:
         if not display.get("address") or not (display.get("port") or display.get("secure_port")):
             raise ZvirtNotFoundError(
                 f"графическая консоль ВМ {vm_id} (ВМ должна быть запущена)")
-        response = self._client.post(
-            f"/vms/{vm_id}/ticket", body={"expired": False, "async": False})
+        response = self._client.post(f"/vms/{vm_id}/ticket", body={"async": False})
         ticket = response.get("ticket") or {}
         return {
             "vm_id": vm_id,
