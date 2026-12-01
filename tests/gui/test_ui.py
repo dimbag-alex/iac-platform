@@ -28,6 +28,8 @@ ZVIRT_ENV = {
     "ZVIRT_USERNAME": os.environ.get("ZVIRT_USERNAME", "admin@zvirt@internalsso"),
     "ZVIRT_PASSWORD": os.environ.get("ZVIRT_PASSWORD", "1"),
     "ZVIRT_VERIFY_TLS": "false",
+    "IAC_ADMIN_PASSWORD": "admin",
+    "DATABASE_URL": "sqlite://",  # изолированная in-memory БД на сеанс
 }
 
 playwright = pytest.importorskip("playwright", reason="playwright не установлен")
@@ -84,11 +86,20 @@ def browser():
         instance.close()
 
 
+def _login(tab, username="admin", password="admin"):
+    """! Вход через форму: логин, пароль, кнопка «Войти»."""
+    tab.fill("#login-name", username)
+    tab.fill("#login-pass", password)
+    tab.click("#login-btn")
+
+
 @pytest.fixture()
 def page(browser, server):
-    """! Свежая вкладка браузера на главной странице UI."""
+    """! Свежая вкладка: главная страница UI, вход выполнен (admin)."""
     tab = browser.new_page()
     tab.goto(server, wait_until="networkidle")
+    _login(tab)
+    tab.wait_for_selector("#overview-cards .card", timeout=15000)
     yield tab
     tab.close()
 
@@ -233,3 +244,41 @@ def test_performance_api_latency(page, server):
     # Локальный backend обязан отдавать health мгновенно; инвентарь — < 5 с
     assert latencies["/api/health"]["avg_ms"] < 200
     assert latencies["/api/v1/vms"]["avg_ms"] < 5000
+
+
+# --- GUI-тесты аутентификации и администрирования ----------------------------
+
+def test_login_screen_shown_for_anonymous(browser, server):
+    """! Без сессии интерфейс показывает форму входа."""
+    tab = browser.new_page()
+    tab.goto(server)
+    tab.wait_for_selector("#login-modal.open", timeout=10000)
+    assert tab.is_visible("#login-name")
+    tab.close()
+
+
+def test_wrong_password_rejected(browser, server):
+    """! Неверный пароль: остаёмся на форме входа, ошибка в тосте."""
+    tab = browser.new_page()
+    tab.goto(server)
+    tab.wait_for_selector("#login-modal.open", timeout=10000)
+    _login(tab, "admin", "wrong")
+    tab.wait_for_selector(".toast.err", timeout=10000)
+    assert tab.is_visible("#login-modal.open")
+    tab.close()
+
+
+def test_admin_tab_and_users_list(page):
+    """! Вкладка «Администрирование»: список пользователей и аудит."""
+    assert page.is_visible("#nav-admin")
+    page.click('nav button[data-tab="admin"]')
+    page.wait_for_selector("#users-wrap table tbody tr", timeout=15000)
+    assert "admin" in page.text_content("#users-wrap")
+    page.wait_for_selector("#audit-events .event", timeout=15000)
+    page.screenshot(path=str(ARTIFACTS / "ui-admin.png"), full_page=True)
+
+
+def test_stand_registry_block_present(page):
+    """! Вкладка «Стенды»: блок реестра версий присутствует."""
+    page.click('nav button[data-tab="stands"]')
+    page.wait_for_selector("#stand-registry", state="attached", timeout=10000)

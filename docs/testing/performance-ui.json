@@ -3,14 +3,14 @@
     "dns": 0,
     "tcp": 0,
     "ttfb": 1,
-    "download": 0,
-    "dom_ready": 5,
-    "full_load": 6
+    "download": 1,
+    "dom_ready": 7,
+    "full_load": 10
   },
   "cdp": {
-    "JSHeapUsedSize_bytes": 1178972,
+    "JSHeapUsedSize_bytes": 2811084,
     "Documents": 3,
-    "Nodes": 558,
+    "Nodes": 705,
     "LayoutCount": 0
   }
 }
