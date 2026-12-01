@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.api import deps
+from backend.app.db.models import User
 from backend.app.main import create_app
 
 from test_service_inventory import CREATE_FLOWS, INVENTORY, make_service
@@ -19,11 +20,17 @@ PAYLOADS = {
 }
 
 
+def _fake_admin() -> User:
+    """! Аутентифицированный admin для тестов (без БД и токена)."""
+    return User(username="tester", role="admin")
+
+
 @pytest.fixture()
 def client():
-    """! TestClient с подменённым сервисом интеграции (без сети)."""
+    """! TestClient с подменёнными сервисом интеграции и пользователем."""
     app = create_app()
     app.dependency_overrides[deps.require_service] = lambda: make_service(PAYLOADS)
+    app.dependency_overrides[deps.get_current_user] = _fake_admin
     with TestClient(app) as test_client:
         yield test_client
 

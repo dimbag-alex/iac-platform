@@ -13,3 +13,9 @@ pytest>=8.0
 
 # Code coverage
 pytest-cov>=5.0
+
+# Database layer (SQLite по умолчанию, PostgreSQL через DATABASE_URL)
+SQLAlchemy>=2.0
+
+# PostgreSQL-драйвер (боевой контур docker-compose)
+psycopg[binary]>=3.1

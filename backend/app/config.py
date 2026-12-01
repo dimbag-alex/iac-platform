@@ -78,6 +78,22 @@ class ZvirtSettings:
 
 
 @dataclass(frozen=True)
+class DbSettings:
+    """! Параметры подсистемы хранения данных."""
+
+    url: str
+
+
+@dataclass(frozen=True)
+class AuthSettings:
+    """! Параметры подсистемы аутентификации и авторизации."""
+
+    session_ttl_hours: float
+    lockout_threshold: int
+    admin_password: str
+
+
+@dataclass(frozen=True)
 class Settings:
     """! Настройки приложения, собранные из переменных окружения."""
 
@@ -85,6 +101,8 @@ class Settings:
     version: str
     debug: bool
     zvirt: ZvirtSettings
+    db: DbSettings
+    auth: AuthSettings
 
 
 def load_settings(env: Dict[str, str] = None) -> Settings:
@@ -103,9 +121,17 @@ def load_settings(env: Dict[str, str] = None) -> Settings:
     )
     return Settings(
         app_name="IaC Platform",
-        version="0.3.0",
+        version="0.4.0",
         debug=_env_bool(source, "IAC_DEBUG", False),
         zvirt=zvirt,
+        db=DbSettings(
+            url=get("DATABASE_URL") or "sqlite:///./iac.db",
+        ),
+        auth=AuthSettings(
+            session_ttl_hours=_env_float(source, "IAC_SESSION_TTL_HOURS", 12.0),
+            lockout_threshold=int(_env_float(source, "IAC_LOCKOUT_THRESHOLD", 5)),
+            admin_password=get("IAC_ADMIN_PASSWORD") or "admin",
+        ),
     )
 
 

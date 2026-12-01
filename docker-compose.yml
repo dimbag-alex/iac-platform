@@ -1,0 +1,39 @@
+# Декларативное развёртывание АИС УЖЦ ВВИ (ТЗ 4.3.3)
+# Боевой вариант: приложение + PostgreSQL. Лабораторный вариант: только app (SQLite).
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      ZVIRT_URL: ${ZVIRT_URL:-https://zhost.lab.loc}
+      ZVIRT_USERNAME: ${ZVIRT_USERNAME:-admin@zvirt@internalsso}
+      ZVIRT_PASSWORD: ${ZVIRT_PASSWORD:?задайте пароль zVirt}
+      ZVIRT_VERIFY_TLS: ${ZVIRT_VERIFY_TLS:-false}
+      DATABASE_URL: postgresql+psycopg://iac:${DB_PASSWORD:-iac}@db:5432/iac
+      IAC_ADMIN_PASSWORD: ${IAC_ADMIN_PASSWORD:?задайте пароль admin}
+    volumes:
+      - iac-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: iac
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-iac}
+      POSTGRES_DB: iac
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iac"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  iac-data:
+  pg-data:

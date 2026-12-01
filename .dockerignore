@@ -1,0 +1,11 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.coverage
+iac.db
+*.db-journal
+docs/testing/coverage-html
+node_modules
+.DS_Store
