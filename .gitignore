@@ -10,3 +10,5 @@ __pycache__/
 html/
 latex/
 rtf/
+iac.db
+*.db-journal

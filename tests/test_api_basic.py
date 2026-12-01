@@ -46,6 +46,7 @@ def test_unknown_route_returns_404():
 def test_inventory_requires_configuration():
     """! Эндпоинты инвентаря отдают 503, если гипервизор не настроен."""
     response = client.get("/api/v1/inventory/hosts")
-    assert response.status_code in (200, 503)
+    # 401 — без токена аутентификации; 503 — если гипервизор не настроен
+    assert response.status_code in (200, 401, 503)
     if response.status_code == 503:
         assert "zVirt" in response.json()["detail"]

@@ -1,13 +1,19 @@
 """!
 @file deps.py
-@brief Зависимости FastAPI: доступ к подсистеме интеграции с гипервизором.
+@brief Зависимости FastAPI: доступ к БД, аутентификация/авторизация,
+подсистема интеграции с гипервизором.
 """
 from functools import lru_cache
 from typing import Optional
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException, Request
+from sqlalchemy.orm import Session as DbSession
 
 from ..config import settings
+from ..db.database import init_schema, make_engine, make_session_factory
+from ..db import repository
+from ..db.models import User
+from ..security import hash_password
 from ..zvirt import (
     ZvirtError,
     ZvirtService,
@@ -16,6 +22,89 @@ from ..zvirt import (
     http_status_for,
 )
 
+#: Иерархия ролей: больше число — шире права (ТЗ 4.2.6, ролевая модель).
+ROLE_LEVEL = {"viewer": 1, "operator": 2, "admin": 3}
+
+
+# ------------------------------------------------------------------
+# База данных
+# ------------------------------------------------------------------
+
+_session_factory = None
+
+
+def configure_database(url: str, *, seed_admin_password: Optional[str] = None) -> None:
+    """!
+    @brief Инициализирует подключение к БД и схему; создаёт admin при пустой БД.
+    Вызывается один раз при старте приложения (и в тестах с in-memory SQLite).
+    """
+    global _session_factory
+    engine = make_engine(url)
+    init_schema(engine)
+    _session_factory = make_session_factory(engine)
+    with _session_factory() as db:
+        if not repository.list_users(db) and seed_admin_password is not None:
+            repository.create_user(db, "admin", hash_password(seed_admin_password), "admin")
+
+
+def get_db() -> DbSession:
+    """! Сессия БД на время запроса (закрывается по завершении)."""
+    if _session_factory is None:
+        raise HTTPException(status_code=503, detail="База данных не инициализирована")
+    db = _session_factory()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# ------------------------------------------------------------------
+# Аутентификация и роли
+# ------------------------------------------------------------------
+
+def _bearer_token(request: Request) -> Optional[str]:
+    """! Токен из заголовка Authorization: Bearer <token>."""
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        return header[7:].strip()
+    return None
+
+
+def get_current_user(request: Request, db: DbSession = Depends(get_db)) -> User:
+    """!
+    @brief Текущий пользователь по сессионному токену.
+    @raises HTTPException 401 — токен отсутствует, недействителен или истёк.
+    """
+    token = _bearer_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Требуется аутентификация (Bearer-токен)")
+    session = repository.get_valid_session(db, token)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Сессия недействительна или истекла")
+    user = repository.get_user(db, session.username)
+    if user is None or user.locked:
+        raise HTTPException(status_code=401, detail="Учётная запись недоступна")
+    return user
+
+
+def require_role(min_role: str):
+    """!
+    @brief Фабрика зависимости: требует роль не ниже заданной.
+    @param min_role Минимальная роль: viewer / operator / admin.
+    """
+    def checker(user: User = Depends(get_current_user)) -> User:
+        if ROLE_LEVEL.get(user.role, 0) < ROLE_LEVEL[min_role]:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Недостаточно прав: требуется роль '{min_role}'",
+            )
+        return user
+    return checker
+
+
+# ------------------------------------------------------------------
+# Интеграция с гипервизором
+# ------------------------------------------------------------------
 
 @lru_cache(maxsize=1)
 def _service_cache() -> ZvirtService:
